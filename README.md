@@ -2,7 +2,7 @@
 
 A 3-way financial reconciliation pipeline that ingests SAP invoices, Tally vouchers, and Bank statements into PostgreSQL, reconciles them across multi-pass deterministic rules, and serves a CFO MIS Dashboard in React.
 
-**Walkthrough Video:** <ADD_VIDEO_LINK_HERE>
+**Walkthrough Video:** https://drive.google.com/file/d/1f1r9xjCgWrN89liO2w9ra2JqewN75Yxr/view?usp=sharing
 
 ## Quick Start
 
