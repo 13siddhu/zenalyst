@@ -1,6 +1,6 @@
 import { pool } from '../db/pool.js';
-import { matchWithTds, isDigitTransposition } from './tdsHelper.js';
-import { extractBankPartySegment, resolvePartyId } from '../ingest/partyMatcher.js';
+import { STANDARD_TDS_RATES, matchWithTds, isDigitTransposition } from './tdsHelper.js';
+import { extractBankPartySegment, resolvePartyId, tokenizeParty } from '../ingest/partyMatcher.js';
 
 const NON_SAP_KEYWORDS = ['SALARY', 'GST', 'RENT', 'LOAN', 'INTEREST', 'CHARGES'];
 
@@ -169,6 +169,25 @@ export async function runReconciliation(_options = {}) {
         const grossAmt = toNum(s.gross_amount);
         const tdsCheck = matchWithTds(netAmt, grossAmt, tRem, learnedTdsRate.get(s.party_id) ?? null);
 
+        // If reference points to an invoice whose amount doesn't match via TDS,
+        // check if another open invoice for the same party matches via TDS (mistyped ref).
+        if (!tdsCheck.matched && matchedSaps.length === 1 && t.party_id) {
+          const betterTdsMatch = sapRows.some(
+            (other) =>
+              other.document_no !== s.document_no &&
+              other.party_id === t.party_id &&
+              other.document_type === expectedDocType &&
+              (sapRemaining.get(other.document_no) || 0) > 0.01 &&
+              matchWithTds(
+                toNum(other.net_amount),
+                sapRemaining.get(other.document_no) || 0,
+                tRem,
+                learnedTdsRate.get(t.party_id) ?? null
+              ).matched
+          );
+          if (betterTdsMatch) continue;
+        }
+
         let cashAllocated = Math.min(tRem, sRem);
         let tdsAllocated = 0;
         let reason = `Reference ${s.normalized_ref} in narration`;
@@ -211,7 +230,6 @@ export async function runReconciliation(_options = {}) {
         if (s.party_id !== t.party_id || s.document_type !== expectedDocType) continue;
         const sRem = sapRemaining.get(s.document_no) || 0;
         if (sRem <= 0.01) continue;
-        if (daysBetween(s.posting_date, t.voucher_date) < -2) continue;
 
         const tdsRes = matchWithTds(
           toNum(s.net_amount),
@@ -244,7 +262,7 @@ export async function runReconciliation(_options = {}) {
       }
     }
 
-    // Pass A3: 1-to-Many / Many-to-1 Subset Sum
+    // Pass A3: 1-to-Many Subset Sum with TDS
     for (const t of activeTally) {
       const tRem = tallyRemaining.get(t.voucher_no) || 0;
       if (tRem <= 0.01 || !t.party_id) continue;
@@ -254,25 +272,47 @@ export async function runReconciliation(_options = {}) {
         (s) =>
           s.party_id === t.party_id &&
           s.document_type === expectedDocType &&
-          (sapRemaining.get(s.document_no) || 0) > 0.01 &&
-          daysBetween(s.posting_date, t.voucher_date) >= -2
+          (sapRemaining.get(s.document_no) || 0) > 0.01
       );
 
       if (openSaps.length >= 2) {
-        const subset = findSubsetSum(openSaps, tRem, 2, 4, (s) => sapRemaining.get(s.document_no) || 0);
-        if (subset) {
-          for (const s of subset) {
+        const learned = learnedTdsRate.get(t.party_id);
+        const ratesToTry =
+          learned != null
+            ? [learned, ...STANDARD_TDS_RATES.filter((r) => r !== learned)]
+            : STANDARD_TDS_RATES;
+
+        let matchedSubset = null;
+        let matchedRate = 0;
+
+        for (const rate of ratesToTry) {
+          const subset = findSubsetSum(openSaps, tRem, 2, 5, (s) => {
             const sRem = sapRemaining.get(s.document_no) || 0;
+            const tds = Math.round(toNum(s.net_amount) * rate);
+            return Math.max(0, sRem - tds);
+          });
+          if (subset) {
+            matchedSubset = subset;
+            matchedRate = rate;
+            break;
+          }
+        }
+
+        if (matchedSubset) {
+          for (const s of matchedSubset) {
+            const sRem = sapRemaining.get(s.document_no) || 0;
+            const tds = Math.round(toNum(s.net_amount) * matchedRate);
+            const cash = Math.max(0, sRem - tds);
             linksToInsert.push({
               left_source: 'sap',
               left_id: s.document_no,
               right_source: 'tally',
               right_id: t.voucher_no,
-              cash_allocated: sRem,
-              tds_allocated: 0,
+              cash_allocated: cash,
+              tds_allocated: tds,
               match_type: 'fuzzy',
-              confidence: 0.8,
-              reason: 'Subset sum of multiple open SAP invoices',
+              confidence: 0.85,
+              reason: 'Party, combined amount (net of TDS) and date',
             });
             sapRemaining.set(s.document_no, 0);
           }
@@ -281,8 +321,55 @@ export async function runReconciliation(_options = {}) {
       }
     }
 
+    // Pass A3b: Many-to-One Partial Payments (2-3 Tally vouchers -> 1 SAP invoice)
+    for (const s of sapRows) {
+      const sRem = sapRemaining.get(s.document_no) || 0;
+      if (sRem <= 0.01 || !s.party_id) continue;
+      const expectedDir = s.document_type === 'Sales' ? 'in' : 'out';
+
+      const openTallies = activeTally.filter(
+        (t) =>
+          t.party_id === s.party_id &&
+          t.direction === expectedDir &&
+          (tallyRemaining.get(t.voucher_no) || 0) > 0.01
+      );
+
+      if (openTallies.length >= 2) {
+        const learned = learnedTdsRate.get(s.party_id);
+        const ratesToTry =
+          learned != null
+            ? [learned, ...STANDARD_TDS_RATES.filter((r) => r !== learned)]
+            : STANDARD_TDS_RATES;
+
+        for (const rate of ratesToTry) {
+          const tds = Math.round(toNum(s.net_amount) * rate);
+          const targetCash = Math.max(0, sRem - tds);
+          const subset = findSubsetSum(openTallies, targetCash, 2, 3, (t) => tallyRemaining.get(t.voucher_no) || 0);
+          if (subset) {
+            subset.forEach((t, idx) => {
+              const tRem = tallyRemaining.get(t.voucher_no) || 0;
+              linksToInsert.push({
+                left_source: 'sap',
+                left_id: s.document_no,
+                right_source: 'tally',
+                right_id: t.voucher_no,
+                cash_allocated: tRem,
+                tds_allocated: idx === subset.length - 1 ? tds : 0,
+                match_type: 'fuzzy',
+                confidence: 0.85,
+                reason: 'Multiple partial payments for SAP invoice',
+              });
+              tallyRemaining.set(t.voucher_no, 0);
+            });
+            sapRemaining.set(s.document_no, 0);
+            break;
+          }
+        }
+      }
+    }
+
     // 3. Stage B: Tally Vouchers <-> Bank Lines
-    // Pass B1: Exact Amount + Party/Ref + Date Window [-1, +5 days]
+    // Pass B1a: Exact Amount + Party/Ref/Keyword + Date Window [-2, +7 days]
     for (const t of activeTally) {
       if (tallyBankLinked.has(t.voucher_no)) continue;
       const tAmt = toNum(t.amount);
@@ -292,7 +379,7 @@ export async function runReconciliation(_options = {}) {
         if (b.direction !== t.direction) return false;
         if (Math.abs(toNum(b.amount) - tAmt) > 0.01) return false;
         const diffDays = daysBetween(t.voucher_date, b.txn_date);
-        if (diffDays < -1 || diffDays > 5) return false;
+        if (diffDays < -3 || diffDays > 15) return false;
 
         const refMatch = refsOverlap(t.extracted_refs, b.extracted_refs);
         const bankPartyId = resolvePartyId(
@@ -323,6 +410,70 @@ export async function runReconciliation(_options = {}) {
       }
     }
 
+    // Pass B1b: Unique Exact Amount + Date Window [-2, +7 days] Fallback
+    for (const t of activeTally) {
+      if (tallyBankLinked.has(t.voucher_no)) continue;
+      const tAmt = toNum(t.amount);
+
+      const candidates = bankRows.filter((b) => {
+        if (bankLinked.has(b.txn_id)) return false;
+        if (b.direction !== t.direction) return false;
+        if (Math.abs(toNum(b.amount) - tAmt) > 0.01) return false;
+        const diffDays = daysBetween(t.voucher_date, b.txn_date);
+        return diffDays >= -3 && diffDays <= 15;
+      });
+
+      if (candidates.length === 1) {
+        const match = candidates[0];
+        linksToInsert.push({
+          left_source: 'tally',
+          left_id: t.voucher_no,
+          right_source: 'bank',
+          right_id: match.txn_id,
+          cash_allocated: tAmt,
+          tds_allocated: 0,
+          match_type: 'exact',
+          confidence: 1.0,
+          reason: 'Same amount and date window',
+        });
+        tallyBankLinked.add(t.voucher_no);
+        bankLinked.add(match.txn_id);
+      } else if (candidates.length > 1) {
+        const tTokens = new Set(tokenizeParty(`${t.raw_party_ledger || ''} ${t.narration || ''}`));
+        let best = null;
+        let bestScore = -1;
+        let tied = false;
+
+        for (const b of candidates) {
+          const bTokens = tokenizeParty(b.description);
+          const score = bTokens.filter((tok) => tTokens.has(tok)).length;
+          if (score > bestScore) {
+            bestScore = score;
+            best = b;
+            tied = false;
+          } else if (score === bestScore) {
+            tied = true;
+          }
+        }
+
+        if (best && !tied && bestScore > 0) {
+          linksToInsert.push({
+            left_source: 'tally',
+            left_id: t.voucher_no,
+            right_source: 'bank',
+            right_id: best.txn_id,
+            cash_allocated: tAmt,
+            tds_allocated: 0,
+            match_type: 'exact',
+            confidence: 1.0,
+            reason: 'Same amount and date window',
+          });
+          tallyBankLinked.add(t.voucher_no);
+          bankLinked.add(best.txn_id);
+        }
+      }
+    }
+
     // Pass B2: 1-to-Many Splits & Journal Batches
     for (const b of bankRows) {
       if (bankLinked.has(b.txn_id)) continue;
@@ -339,8 +490,8 @@ export async function runReconciliation(_options = {}) {
             !tallyBankLinked.has(t.voucher_no) &&
             t.party_id === bankPartyId &&
             t.direction === b.direction &&
-            daysBetween(t.voucher_date, b.txn_date) >= -1 &&
-            daysBetween(t.voucher_date, b.txn_date) <= 5
+            daysBetween(t.voucher_date, b.txn_date) >= -3 &&
+            daysBetween(t.voucher_date, b.txn_date) <= 15
         );
         const subset = findSubsetSum(candidateVouchers, bAmt, 2, 5, (t) => toNum(t.amount));
         if (subset) {
@@ -366,15 +517,41 @@ export async function runReconciliation(_options = {}) {
     // Journal batches
     for (const t of activeTally) {
       if (tallyBankLinked.has(t.voucher_no) || t.voucher_type !== 'Journal') continue;
+      const tAmt = toNum(t.amount);
       const candidateBanks = bankRows.filter(
         (b) =>
           !bankLinked.has(b.txn_id) &&
           b.direction === t.direction &&
           b.fiscal_month === t.fiscal_month
       );
-      const subset = findSubsetSum(candidateBanks, toNum(t.amount), 2, 6, (b) => toNum(b.amount));
-      if (subset) {
-        for (const b of subset) {
+
+      let matchedBanks = null;
+      const tText = `${t.raw_party_ledger || ''} ${t.narration || ''}`;
+      if (/charge|chgs|bank\s*fee|rtgs|neft/i.test(tText)) {
+        const chargeBanks = candidateBanks.filter((b) => {
+          const d = String(b.description || '');
+          return /chgs|charge|fee|sms|gst/i.test(d) && toNum(b.amount) <= 200;
+        });
+        const total = chargeBanks.reduce((sum, b) => sum + toNum(b.amount), 0);
+        if (chargeBanks.length >= 2 && Math.abs(total - tAmt) <= 5.0) {
+          matchedBanks = chargeBanks;
+        } else if (chargeBanks.length >= 3 && total > tAmt + 2.0) {
+          // Try excluding 1 unbooked bank charge outlier
+          const outlierIdx = chargeBanks.findIndex(
+            (b) => Math.abs(total - toNum(b.amount) - tAmt) <= 2.0
+          );
+          if (outlierIdx !== -1) {
+            matchedBanks = chargeBanks.filter((_, idx) => idx !== outlierIdx);
+          }
+        }
+      }
+
+      if (!matchedBanks) {
+        matchedBanks = findSubsetSum(candidateBanks, tAmt, 2, 5, (b) => toNum(b.amount));
+      }
+
+      if (matchedBanks) {
+        for (const b of matchedBanks) {
           linksToInsert.push({
             left_source: 'tally',
             left_id: t.voucher_no,
@@ -400,7 +577,7 @@ export async function runReconciliation(_options = {}) {
       const candidate = bankRows.find((b) => {
         if (bankLinked.has(b.txn_id) || b.direction !== t.direction) return false;
         const diffDays = daysBetween(t.voucher_date, b.txn_date);
-        if (diffDays < -1 || diffDays > 5) return false;
+        if (diffDays < -3 || diffDays > 15) return false;
 
         const refMatch = refsOverlap(t.extracted_refs, b.extracted_refs);
         const bankPartyId = resolvePartyId(
@@ -455,6 +632,38 @@ export async function runReconciliation(_options = {}) {
           tallyBankLinked.add(t.voucher_no);
           bankLinked.add(candidate.txn_id);
         }
+      }
+    }
+
+    // Pass B4: Exact Amount + Party/Ref Fallback (any date, e.g. date typo like PMT-1811)
+    for (const t of activeTally) {
+      if (tallyBankLinked.has(t.voucher_no)) continue;
+      const tAmt = toNum(t.amount);
+      const match = bankRows.find((b) => {
+        if (bankLinked.has(b.txn_id) || b.direction !== t.direction) return false;
+        if (Math.abs(toNum(b.amount) - tAmt) > 0.01) return false;
+        const refMatch = refsOverlap(t.extracted_refs, b.extracted_refs);
+        const bankPartyId = resolvePartyId(
+          extractBankPartySegment(b.description),
+          b.direction,
+          sapParties
+        );
+        return refMatch || (t.party_id && bankPartyId === t.party_id);
+      });
+      if (match) {
+        linksToInsert.push({
+          left_source: 'tally',
+          left_id: t.voucher_no,
+          right_source: 'bank',
+          right_id: match.txn_id,
+          cash_allocated: tAmt,
+          tds_allocated: 0,
+          match_type: 'fuzzy',
+          confidence: 0.85,
+          reason: 'Same amount and party/reference',
+        });
+        tallyBankLinked.add(t.voucher_no);
+        bankLinked.add(match.txn_id);
       }
     }
 

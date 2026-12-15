@@ -1,0 +1,27 @@
+{
+  "name": "zenalyst-mis",
+  "version": "1.0.0",
+  "description": "Mini MIS Dashboard - 3-way financial reconciliation (SAP, Tally, Bank)",
+  "type": "module",
+  "main": "server/index.js",
+  "bin": {
+    "run": "./cli.js"
+  },
+  "scripts": {
+    "start": "node server/index.js",
+    "api": "node server/index.js",
+    "dashboard": "node server/index.js",
+    "dev": "node --watch server/index.js",
+    "db:init": "node -e \"import('./src/db/pool.js').then(m => m.initSchema().then(() => process.exit(0))).catch(err => { console.error(err); process.exit(1); })\"",
+    "test": "node --test tests/*.test.js"
+  },
+  "dependencies": {
+    "commander": "^12.1.0",
+    "cors": "^2.8.5",
+    "csv-parse": "^5.6.0",
+    "dotenv": "^16.4.5",
+    "express": "^4.21.1",
+    "pg": "^8.13.1"
+  }
+}
+

@@ -102,19 +102,54 @@ export function resolvePartyId(rawText, direction, sapParties) {
   const exact = candidates.find((p) => p.normalized_key === key);
   if (exact) return exact.party_id;
 
-  // 2. Token-prefix matching
-  const rawTokens = tokenizeParty(rawText);
+  // 1b. Unsorted concatenated key match (handles "Sai Krupa Earthworks" vs "Saikrupa Earth Works")
+  const rawConcat = tokenizeParty(rawText).join('');
+  const rawUnsorted = String(rawText)
+    .toLowerCase()
+    .replace(/\bm\/s\b\.?/g, ' ')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter((t) => t.length > 0 && !STOP_WORDS.has(t))
+    .join('');
+
+  for (const party of candidates) {
+    const partyUnsorted = String(party.canonical_name)
+      .toLowerCase()
+      .replace(/\bm\/s\b\.?/g, ' ')
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .trim()
+      .split(/\s+/)
+      .filter((t) => t.length > 0 && !STOP_WORDS.has(t))
+      .join('');
+    if (rawUnsorted && partyUnsorted && (rawUnsorted === partyUnsorted || rawConcat === partyUnsorted)) {
+      return party.party_id;
+    }
+  }
+
+  // 2. Token-prefix matching (ignore single-char truncated tokens like 'L')
+  const rawTokens = tokenizeParty(rawText).filter((t) => t.length > 1);
   if (rawTokens.length === 0) return null;
 
   for (const party of candidates) {
-    const partyTokens = tokenizeParty(party.canonical_name);
+    const partyTokens = tokenizeParty(party.canonical_name).filter((t) => t.length > 1);
     if (partyTokens.length === 0) continue;
 
-    // Every token in rawTokens must prefix-match at least one token in partyTokens
-    const allMatch = rawTokens.every((rt) =>
-      partyTokens.some((pt) => pt.startsWith(rt) || rt.startsWith(pt))
-    );
-    if (allMatch) {
+    let matchedCount = partyTokens.filter((pt) =>
+      rawTokens.some((rt) => pt.startsWith(rt) || rt.startsWith(pt))
+    ).length;
+
+    // Acronym check (e.g. "rmc" matching "ready mix concrete")
+    if (matchedCount < partyTokens.length) {
+      const partyInitials = partyTokens.map((pt) => pt[0]).join('');
+      for (const rt of rawTokens) {
+        if (rt.length >= 3 && partyInitials.includes(rt)) {
+          matchedCount += 1;
+        }
+      }
+    }
+
+    if (matchedCount === partyTokens.length || matchedCount >= 2) {
       return party.party_id;
     }
   }

@@ -60,7 +60,7 @@ export async function ingestAll(inputDir) {
     if (await fileExists(openingPath)) {
       const rawJson = await fs.readFile(openingPath, 'utf8');
       const ob = JSON.parse(rawJson);
-      const asOf = parseDateOrIso(ob.as_of_date);
+      const asOf = parseDateOrIso(ob.as_of_date ?? ob.as_of);
 
       await client.query(
         `INSERT INTO account_metadata (
@@ -287,7 +287,7 @@ export async function ingestAll(inputDir) {
             txnDate.isoDate,
             valueDate ? valueDate.isoDate : null,
             description,
-            row['Bank Ref No'] || null,
+            row['Ref / Cheque No'] || row['Bank Ref No'] || null,
             JSON.stringify(extractedRefs),
             direction,
             amount,

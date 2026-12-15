@@ -28,13 +28,8 @@ export async function calculateAllMIS(targetMonths = null) {
 
   if (!months || months.length === 0) {
     const { rows } = await pool.query(`
-      SELECT DISTINCT fiscal_month FROM (
-        SELECT fiscal_month FROM sap_invoices
-        UNION
-        SELECT fiscal_month FROM tally_vouchers
-        UNION
-        SELECT fiscal_month FROM bank_transactions
-      ) m
+      SELECT DISTINCT fiscal_month
+      FROM bank_transactions
       ORDER BY fiscal_month ASC
     `);
     months = rows.map((r) => r.fiscal_month);
@@ -82,7 +77,15 @@ export async function calculateAllMIS(targetMonths = null) {
       `SELECT
          s.document_type,
          s.gross_amount,
-         COALESCE(SUM(rl.cash_allocated + rl.tds_allocated), 0) AS settled
+         COALESCE(
+           SUM(
+             CASE
+               WHEN t.voucher_no IS NOT NULL THEN rl.cash_allocated + rl.tds_allocated
+               ELSE 0
+             END
+           ),
+           0
+         ) AS settled
        FROM sap_invoices s
        LEFT JOIN reconciliation_links rl
          ON rl.left_source = 'sap' AND rl.left_id = s.document_no AND rl.right_source = 'tally'
@@ -98,7 +101,7 @@ export async function calculateAllMIS(targetMonths = null) {
     for (const row of outstandingRows) {
       const gross = Number(row.gross_amount) || 0;
       const settled = Number(row.settled) || 0;
-      if (settled < gross - 1.0) {
+      if (settled < gross - 2.0) {
         if (row.document_type === 'Sales') receivables += gross;
         else if (row.document_type === 'Purchase') payables += gross;
       }
